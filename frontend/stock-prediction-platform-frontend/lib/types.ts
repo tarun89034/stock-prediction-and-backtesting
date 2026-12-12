@@ -69,7 +69,14 @@ export interface PredictionResult {
   }>
   model_accuracy: number
   walk_forward_score: number
+  /** Accuracy of always predicting "up" on the same walk-forward test days, 0-100. */
+  baseline_accuracy: number
 }
+
+/** Points by which a model must beat the always-up baseline to count as an edge. */
+export const EDGE_MIN_POINTS = 3
+/** Points above the baseline at which the edge is shown as solid rather than marginal. */
+export const EDGE_SOLID_POINTS = 6
 
 export interface ParameterSweepRequest {
   ticker: string

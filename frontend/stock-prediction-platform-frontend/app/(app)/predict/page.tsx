@@ -7,7 +7,7 @@ import { PredictConfig } from "@/components/predict/predict-config"
 import { PredictResults } from "@/components/predict/predict-results"
 import { useStore } from "@/lib/store"
 import { api } from "@/lib/api"
-import type { PredictionResult } from "@/lib/types"
+import { EDGE_MIN_POINTS, type PredictionResult } from "@/lib/types"
 
 export default function PredictPage() {
   const [result, setResult] = useState<PredictionResult | null>(null)
@@ -33,8 +33,8 @@ export default function PredictPage() {
         date: new Date().toISOString().split("T")[0],
       })
       toast.success(`Prediction generated for ${ticker}`)
-      if (result.walk_forward_score < 53) {
-        toast.warning("Walk-forward accuracy is below 53%")
+      if (result.walk_forward_score - result.baseline_accuracy < EDGE_MIN_POINTS) {
+        toast.warning(`Model does not beat always predicting "up" (${result.baseline_accuracy.toFixed(1)}%)`)
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : "Prediction failed"

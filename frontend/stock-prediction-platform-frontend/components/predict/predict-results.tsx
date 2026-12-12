@@ -15,7 +15,7 @@ import { ArrowUp, ArrowDown, Minus, AlertTriangle, Brain } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { formatCurrency } from "@/lib/format"
 import { useStore } from "@/lib/store"
-import type { PredictionResult } from "@/lib/types"
+import { EDGE_MIN_POINTS, EDGE_SOLID_POINTS, type PredictionResult } from "@/lib/types"
 
 interface PredictResultsProps {
   result: PredictionResult | null
@@ -72,8 +72,11 @@ export function PredictResults({ result }: PredictResultsProps) {
     )
   }
 
-  const wfColor = result.walk_forward_score < 53 ? "text-loss" : result.walk_forward_score < 56 ? "text-warning" : "text-profit"
-  const lowConfidence = result.walk_forward_score < 53
+  // Judge the model against always predicting "up", not against 50%:
+  // up-days usually outnumber down-days, so 50% is too low a bar.
+  const edge = result.walk_forward_score - result.baseline_accuracy
+  const wfColor = edge < EDGE_MIN_POINTS ? "text-loss" : edge < EDGE_SOLID_POINTS ? "text-warning" : "text-profit"
+  const lowConfidence = edge < EDGE_MIN_POINTS
 
   // SHAP chart data (sorted by absolute impact)
   const shapData = [...result.shap_explanation]
@@ -112,9 +115,12 @@ export function PredictResults({ result }: PredictResultsProps) {
           </p>
         </div>
         <div className="rounded-lg border border-border bg-card p-4">
-          <p className="text-xs text-muted-foreground">Model Accuracy</p>
+          <p className="text-xs text-muted-foreground">Always-&quot;Up&quot; Baseline</p>
           <p className="mt-1 font-mono text-xl font-bold tabular-nums text-card-foreground">
-            {result.model_accuracy.toFixed(1)}%
+            {result.baseline_accuracy.toFixed(1)}%
+          </p>
+          <p className="mt-0.5 text-[11px] text-muted-foreground">
+            Model {edge >= 0 ? "+" : ""}{edge.toFixed(1)} pts
           </p>
         </div>
         <div className="rounded-lg border border-border bg-card p-4">
@@ -132,8 +138,9 @@ export function PredictResults({ result }: PredictResultsProps) {
           <div>
             <p className="text-sm font-semibold text-loss">Low Model Confidence</p>
             <p className="mt-1 text-xs text-muted-foreground">
-              Walk-forward accuracy is below 53%. This model has NO meaningful edge for this ticker.
-              Predictions are essentially random. Do NOT make financial decisions based on this output.
+              Walk-forward accuracy ({result.walk_forward_score.toFixed(1)}%) does not beat always predicting
+              &quot;up&quot; ({result.baseline_accuracy.toFixed(1)}%) by at least {EDGE_MIN_POINTS} points. This model has NO
+              meaningful edge for this ticker. Do NOT make financial decisions based on this output.
             </p>
           </div>
         </div>

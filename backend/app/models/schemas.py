@@ -49,6 +49,8 @@ class PredictionResult(BaseModel):
     shap_explanation: list[dict]  # [{feature, value, impact}]
     model_accuracy: float  # percentage, 0-100
     walk_forward_score: float  # percentage, 0-100
+    # Always predicting "up" on the same walk-forward test days, 0-100.
+    baseline_accuracy: float
 
 class ParameterSweepRequest(BaseModel):
     ticker: str

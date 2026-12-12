@@ -18,7 +18,9 @@ class StockPredictor:
     - Walk-forward validation: split the history into equal chunks of trading
       days, train on chunks 1..N and test on chunk N+1, then slide forward.
       This prevents look-ahead bias.
-    - Feature engineering uses ONLY lagged features (no future data leakage).
+    - Features use data through day t only; the target is the t -> t+1 move
+      (no future data leakage). Accuracy is reported next to the always-up
+      baseline on the same test days.
     """
 
     def __init__(self):
@@ -33,15 +35,19 @@ class StockPredictor:
         start_date = end_date - timedelta(days=3 * 365)
         df = self.data_fetcher.fetch_historical(request.ticker, start_date, end_date)
 
-        # Build features
-        features_df = self._build_features(df)
-        features_df.dropna(inplace=True)
+        # Build features. Rows with complete features include the newest
+        # session; only rows that also have a known next-day return can be
+        # used for training. The newest row is the one we forecast from.
+        all_features = self._build_features(df)
+        feature_cols = [c for c in all_features.columns if c.startswith("feat_")]
+        feature_rows = all_features.dropna(subset=feature_cols)
+        features_df = feature_rows.dropna(subset=["target_return"])
+        forecast_row = feature_rows[feature_cols].iloc[-1:]
 
         # Walk-forward validation
-        wf_accuracy, wf_predictions = self._walk_forward_validate(features_df)
+        wf_accuracy, wf_predictions, baseline = self._walk_forward_validate(features_df)
 
-        # Train final model on ALL data
-        feature_cols = [c for c in features_df.columns if c.startswith("feat_")]
+        # Train final model on ALL labelled data
         X = features_df[feature_cols]
         y = (features_df["target_return"] > 0).astype(int)  # 1 = up, 0 = down
 
@@ -60,12 +66,16 @@ class StockPredictor:
         from app.services.explainer import SHAPExplainer
 
         explainer = SHAPExplainer()
-        shap_explanation = explainer.explain(model, X, feature_cols)
+        # Explain the row actually being forecast, not the last training row.
+        shap_explanation = explainer.explain(model, forecast_row, feature_cols)
 
         # Generate forward predictions
         current_price = float(df["close"].iloc[-1])
+        # Crypto trades every day; equities only on business days. Infer it
+        # from the history itself rather than from the ticker's spelling.
+        trades_weekends = bool((pd.DatetimeIndex(df.index).dayofweek >= 5).any())
         predictions = self._generate_forward_predictions(
-            model, features_df, feature_cols, current_price, request.prediction_days
+            model, forecast_row, request.prediction_days, trades_weekends
         )
 
         # Determine signal
@@ -83,73 +93,72 @@ class StockPredictor:
             predictions=predictions,
             signal=signal,
             shap_explanation=shap_explanation,
-            # Both scores are percentages (0-100), not fractions -- the API
-            # contract and the UI's 53/56% thresholds are expressed that way.
+            # All three scores are percentages (0-100), not fractions -- the
+            # UI judges walk_forward_score against baseline_accuracy.
             model_accuracy=round(float(wf_accuracy) * 100, 2),
             walk_forward_score=round(float(wf_accuracy) * 100, 2),
+            baseline_accuracy=round(float(baseline) * 100, 2),
         )
 
     def _build_features(self, df: pd.DataFrame) -> pd.DataFrame:
         """
-        Build features from OHLCV data. ALL features are lagged
-        to prevent look-ahead bias.
+        Build features from OHLCV data.
+
+        No look-ahead: every feature at row t uses data up to and including
+        day t's close, and the target at row t is the move from t's close to
+        t+1's close -- strictly after every input. (Features used to be
+        shifted a further day, which wasted the latest close and made the
+        live forecast predict a move that had already happened.)
         """
         features = df.copy()
+        close, volume = features["close"], features["volume"]
 
-        # Price-based features (all lagged by 1 day)
-        features["feat_return_1d"] = features["close"].pct_change(1).shift(1)
-        features["feat_return_5d"] = features["close"].pct_change(5).shift(1)
-        features["feat_return_20d"] = features["close"].pct_change(20).shift(1)
+        # Price-based features
+        features["feat_return_1d"] = close.pct_change(1)
+        features["feat_return_5d"] = close.pct_change(5)
+        features["feat_return_20d"] = close.pct_change(20)
 
         # Volatility
-        features["feat_volatility_20d"] = (
-            features["close"].pct_change().rolling(20).std().shift(1)
-        )
+        features["feat_volatility_20d"] = close.pct_change().rolling(20).std()
 
         # Moving average ratios
-        features["feat_sma_20_ratio"] = (
-            features["close"].shift(1)
-            / features["close"].rolling(20).mean().shift(1)
-        )
-        features["feat_sma_50_ratio"] = (
-            features["close"].shift(1)
-            / features["close"].rolling(50).mean().shift(1)
-        )
+        features["feat_sma_20_ratio"] = close / close.rolling(20).mean()
+        features["feat_sma_50_ratio"] = close / close.rolling(50).mean()
 
         # RSI
-        delta = features["close"].diff()
+        delta = close.diff()
         gain = delta.where(delta > 0, 0).rolling(14).mean()
         loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
         rs = gain / loss
-        features["feat_rsi"] = (100 - (100 / (1 + rs))).shift(1)
+        features["feat_rsi"] = 100 - (100 / (1 + rs))
 
         # Volume features
-        features["feat_volume_ratio"] = (
-            features["volume"].shift(1)
-            / features["volume"].rolling(20).mean().shift(1)
-        )
+        features["feat_volume_ratio"] = volume / volume.rolling(20).mean()
 
         # MACD
-        ema12 = features["close"].ewm(span=12).mean()
-        ema26 = features["close"].ewm(span=26).mean()
-        features["feat_macd"] = (ema12 - ema26).shift(1)
-        features["feat_macd_signal"] = (
-            (ema12 - ema26).ewm(span=9).mean().shift(1)
-        )
+        ema12 = close.ewm(span=12).mean()
+        ema26 = close.ewm(span=26).mean()
+        features["feat_macd"] = ema12 - ema26
+        features["feat_macd_signal"] = (ema12 - ema26).ewm(span=9).mean()
 
-        # Target: next-day return (THIS is what we predict)
-        features["target_return"] = features["close"].pct_change(1).shift(-1)
+        # Target: next-day return (THIS is what we predict). NaN on the
+        # newest row, which is why that row is forecast from, not trained on.
+        features["target_return"] = close.pct_change(1).shift(-1)
 
         return features
 
     def _walk_forward_validate(
         self, df: pd.DataFrame, n_splits: int = 6
-    ) -> tuple[float, list]:
+    ) -> tuple[float, list, float]:
         """
         Walk-forward validation: the ONLY honest way to validate
         a time-series model.
 
         Train on expanding window, test on next chunk.
+
+        Returns (accuracy, predictions, baseline). The baseline is the
+        accuracy of always predicting "up" on the same test days -- the bar a
+        model has to clear, since up-days usually outnumber down-days.
         """
         feature_cols = [c for c in df.columns if c.startswith("feat_")]
         X = df[feature_cols].values
@@ -157,6 +166,7 @@ class StockPredictor:
 
         split_size = len(df) // (n_splits + 1)
         accuracies = []
+        baselines = []
         all_predictions = []
 
         if split_size == 0:
@@ -164,7 +174,7 @@ class StockPredictor:
                 f"Only {len(df)} rows after feature building -- too few for "
                 f"{n_splits} walk-forward splits"
             )
-            return 0.5, []
+            return 0.5, [], 0.5
 
         for i in range(1, n_splits + 1):
             # Fold i trains on the first i chunks and tests on chunk i + 1.
@@ -187,40 +197,44 @@ class StockPredictor:
             preds = model.predict(X_test)
             acc = accuracy_score(y_test, preds)
             accuracies.append(acc)
+            baselines.append(float(np.mean(y_test)))
             all_predictions.extend(preds.tolist())
 
-        avg_accuracy = np.mean(accuracies) if accuracies else 0.5
+        avg_accuracy = float(np.mean(accuracies)) if accuracies else 0.5
+        avg_baseline = float(np.mean(baselines)) if baselines else 0.5
         logger.info(
-            f"Walk-forward accuracy: {avg_accuracy:.4f} "
-            f"across {len(accuracies)} splits"
+            f"Walk-forward accuracy: {avg_accuracy:.4f} vs always-up "
+            f"{avg_baseline:.4f} across {len(accuracies)} splits"
         )
-        return avg_accuracy, all_predictions
+        return avg_accuracy, all_predictions, avg_baseline
 
     def _generate_forward_predictions(
         self,
         model: xgb.XGBClassifier,
-        features_df: pd.DataFrame,
-        feature_cols: list[str],
-        current_price: float,
+        forecast_row: pd.DataFrame,
         days: int,
+        trades_weekends: bool = False,
     ) -> list[dict]:
         """
-        Generate forward-looking predictions.
-        NOTE: Beyond day 1, these are increasingly unreliable.
-        We use the last known features (honest approach).
+        Generate forward-looking predictions from the newest session's
+        features (forecast_row: one row, built from data through the latest
+        close). Day 1 is the next trading day.
+        NOTE: Beyond day 1, these are increasingly unreliable -- they are the
+        day-1 probability decayed toward 0.5, not separate forecasts.
         """
-        from pandas.tseries.offsets import BDay
+        from pandas.tseries.offsets import BDay, Day
 
-        last_features = features_df[feature_cols].iloc[-1:].values
-        last_date = features_df.index[-1]
+        step = Day if trades_weekends else BDay
+        last_features = forecast_row.values
+        last_date = forecast_row.index[-1]
 
         predictions = []
         prob = model.predict_proba(last_features)[0]
 
         for day in range(1, days + 1):
-            # Forecast horizons are trading days, not calendar days: a Friday
-            # close's day-1 forecast is for Monday, never Saturday.
-            pred_date = pd.Timestamp(last_date) + BDay(day)
+            # Forecast horizons are trading days: for equities a Friday
+            # close's day-1 forecast is Monday; crypto steps calendar days.
+            pred_date = pd.Timestamp(last_date) + step(day)
             # Confidence decays over time (honest)
             decay = 0.85 ** (day - 1)
             adjusted_prob = 0.5 + (prob[1] - 0.5) * decay

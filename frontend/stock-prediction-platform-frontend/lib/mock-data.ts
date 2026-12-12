@@ -150,6 +150,7 @@ export const mockPredictionResult: PredictionResult = {
   ],
   model_accuracy: 57.2,
   walk_forward_score: 54.8,
+  baseline_accuracy: 53.1,
 }
 
 export const mockSweepResult: ParameterSweepResult = {
