@@ -209,7 +209,7 @@ class StockPredictor:
         NOTE: Beyond day 1, these are increasingly unreliable.
         We use the last known features (honest approach).
         """
-        from datetime import timedelta
+        from pandas.tseries.offsets import BDay
 
         last_features = features_df[feature_cols].iloc[-1:].values
         last_date = features_df.index[-1]
@@ -218,7 +218,9 @@ class StockPredictor:
         prob = model.predict_proba(last_features)[0]
 
         for day in range(1, days + 1):
-            pred_date = last_date + timedelta(days=day)
+            # Forecast horizons are trading days, not calendar days: a Friday
+            # close's day-1 forecast is for Monday, never Saturday.
+            pred_date = pd.Timestamp(last_date) + BDay(day)
             # Confidence decays over time (honest)
             decay = 0.85 ** (day - 1)
             adjusted_prob = 0.5 + (prob[1] - 0.5) * decay

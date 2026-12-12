@@ -3,7 +3,7 @@ uvicorn[standard]==0.30.0
 pydantic-settings==2.5.0
 sqlalchemy[asyncio]==2.0.35
 aiosqlite==0.20.0
-yfinance==0.2.54
+yfinance==1.2.0
 vectorbt==0.26.2
 xgboost==2.1.1
 shap==0.46.0

@@ -35,6 +35,18 @@ def _is_index(ticker: str) -> bool:
     return ticker.startswith("^") or ticker in _NON_CARET_INDICES
 
 
+def _td_symbol(ticker: str) -> str:
+    """Map a yfinance ticker to TwelveData's symbol format.
+    Crypto pairs use a slash there (BTC-USD -> BTC/USD); exchange suffixes are
+    dropped (TwelveData's free tier only covers US listings anyway)."""
+    if "-" in ticker and "." not in ticker:
+        base, _, quote = ticker.rpartition("-")
+        if quote in {"USD", "USDT", "EUR", "GBP", "INR", "JPY", "BTC", "ETH"}:
+            return f"{base}/{quote}"
+    symbol = ticker.split(".")[0] if "." in ticker else ticker
+    return symbol.lstrip("^")
+
+
 def _td_quote(ticker: str) -> Optional[dict]:
     """Fetch a quote from TwelveData. Returns raw JSON dict or None.
     Uses rate limiter and cache (5 min TTL). Skips indices."""
@@ -55,11 +67,7 @@ def _td_quote(ticker: str) -> Optional[dict]:
         return None
 
     try:
-        # Strip yfinance-style suffixes — TwelveData uses its own exchange param
-        # For US tickers (no suffix) this works directly.
-        symbol = ticker.split(".")[0] if "." in ticker else ticker
-        # Remove ^ prefix for index tickers — TwelveData doesn't use it
-        symbol = symbol.lstrip("^")
+        symbol = _td_symbol(ticker)
         resp = httpx.get(
             f"{_TWELVEDATA_BASE}/quote",
             params={"symbol": symbol, "apikey": api_key},
@@ -89,8 +97,7 @@ def _td_time_series(ticker: str, outputsize: int = 30, interval: str = "1day",
     if not api_key:
         return None
     try:
-        symbol = ticker.split(".")[0] if "." in ticker else ticker
-        symbol = symbol.lstrip("^")
+        symbol = _td_symbol(ticker)
         params: dict = {"symbol": symbol, "interval": interval, "apikey": api_key}
         if start_date and end_date:
             params["start_date"] = start_date
@@ -405,10 +412,22 @@ class DataFetcher:
         Returns dict with price, change, changePct, prevClose."""
         try:
             stock = yf.Ticker(ticker)
-            hist = stock.history(period="5d")
-            if not hist.empty and len(hist) >= 1:
-                price = float(hist["Close"].iloc[-1])
-                prev_close = float(hist["Close"].iloc[-2]) if len(hist) >= 2 else price
+            # Yahoo sometimes publishes the latest session with a NaN close
+            # (seen on NSE). The quote metadata still carries that session's
+            # price, so use it; otherwise fall back to the last valid close.
+            raw = stock.history(period="5d")["Close"]
+            closes = raw.dropna()
+            if len(closes) >= 1:
+                if len(raw) and pd.isna(raw.iloc[-1]):
+                    meta_price = (stock.history_metadata or {}).get("regularMarketPrice")
+                    if meta_price and meta_price > 0:
+                        price, prev_close = float(meta_price), float(closes.iloc[-1])
+                    else:
+                        price = float(closes.iloc[-1])
+                        prev_close = float(closes.iloc[-2]) if len(closes) >= 2 else price
+                else:
+                    price = float(closes.iloc[-1])
+                    prev_close = float(closes.iloc[-2]) if len(closes) >= 2 else price
                 change = round(price - prev_close, 2)
                 change_pct = round((change / prev_close) * 100, 2) if prev_close != 0 else 0.0
                 return {
